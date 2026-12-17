@@ -14,10 +14,21 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IONotifier.h>
+#include <kern/clock.h>
+#include "PenMotion.h"
+#include "PenBlePressure.h"
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+#include <IOKit/hid/IOHIDElement.h>
+#endif
 #endif
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -45,6 +56,15 @@ static const unsigned char descriptor[]={
     0x19,0x00,0x29,0x65,0x15,0x00,0x25,0x65,
     0x75,0x08,0x95,0x06,0x81,0x00,
     0x85,0x02,0x05,0x0c,0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
+    0x75,0x01,0x95,0x04,0x81,0x02,
+    0x75,0x04,0x95,0x01,0x81,0x03,0xc0
+};
+// Consumer Control Application collection (UsagePage=0x0C / Usage=0x01) for built-in physical
+// Power/Volume buttons: matches in-kernel IOHIDEventDriver (IOProbeScore = 50000) so physical
+// Power/Volume single-press wake/lock routes directly without DriverKit swallowing Report 2.
+static const unsigned char powerKeyDescriptor[]={
+    0x05,0x0c,0x09,0x01,0xa1,0x01,0x85,0x02,
+    0x09,0x40,0x09,0x30,0x09,0xe9,0x09,0xea,0x15,0x00,0x25,0x01,
     0x75,0x01,0x95,0x04,0x81,0x02,
     0x75,0x04,0x95,0x01,0x81,0x03,0xc0
 };
@@ -243,6 +263,446 @@ static void install(IORegistryEntry *driver) {
 #endif
 #endif
 }  // namespace edge
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+static const unsigned char penDescriptor[] = {
+    0x05,0x0d,0x09,0x02,0xa1,0x01,0x85,0x04, // Digitizer / Pen, report 4
+    0x09,0x20,0xa1,0x00,                     // Physical stylus
+    0x09,0x32,0x09,0x42,0x09,0x44,0x09,0x5a, // Range, tip, two barrel switches
+    0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x04,0x81,0x02,0x75,0x04,0x95,0x01,0x81,0x03,
+    0x05,0x01,0x09,0x30,0x09,0x31,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x02,0x81,0x02,
+    0x05,0x0d,0x09,0x30,0x26,0xff,0x1f,0x95,0x01,0x81,0x02, // Pressure
+    0x09,0x3d,0x09,0x3e,0x15,0xba,0x25,0x46,0x75,0x08,0x95,0x02,0x81,0x02,
+    0xc0,0xc0
+};
+class NativeHidInput;
+static NativeHidInput *keyboardDevice;
+static NativeHidInput *penDevice;
+static NativeHidInput *penPointerDevice;
+static unsigned penMotionOptions=PEN_MOTION_DEFAULT_V3;
+static unsigned penKeymapOptions=0;
+extern "C" void native_hid_pen_keymap_ready(unsigned value) {
+    __atomic_store_n(&penKeymapOptions,value,__ATOMIC_RELEASE);
+}
+extern "C" bool native_hid_pen_options_valid(unsigned value) {
+    return penMotion::valid(value) || pen_motion_legacy(value)!=0;
+}
+extern "C" unsigned native_hid_pen_options(unsigned value,bool write) {
+    if(write && !penMotion::valid(value))value=pen_motion_legacy(value);
+    if(write && penMotion::valid(value))__atomic_store_n(&penMotionOptions,value,__ATOMIC_RELEASE);
+    return __atomic_load_n(&penMotionOptions,__ATOMIC_ACQUIRE);
+}
+static uint64_t penNowUs() {
+    uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;
+}
+struct PenPointerSample {unsigned x,y;bool range,contact,scroll,rightBtn,middleBtn,keepPos;};
+struct PenShortcutPayload {uint8_t mods,key;};
+// Keep coordinates and 3 buttons (Left/Right/Middle) in one absolute pointer
+// report so dragging, right-click, middle-click and wheel stay serialized.
+static const unsigned char penPointerDescriptor[] = {
+    0x05,0x01,0x09,0x02,0xa1,0x01,0x09,0x01,0xa1,0x00,
+    0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x03,0x81,0x02,
+    0x75,0x05,0x95,0x01,0x81,0x03,
+    0x05,0x01,0x09,0x30,0x09,0x31,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x02,0x81,0x02,
+    0x09,0x38,0x15,0x81,0x25,0x7f,0x75,0x08,0x95,0x01,0x81,0x06, // Relative wheel
+    0xc0,0xc0
+};
+static bool penShortcutForMode(unsigned mode, uint8_t &mods, uint8_t &key) {
+    // USB HID keyboard modifiers: LShift=0x02, LGUI(Cmd)=0x08.
+    switch (mode) {
+    case PEN_KEY_SCREENSHOT: mods = 0x0a; key = 0x21; return true; // Cmd+Shift+4
+    case PEN_KEY_UNDO:       mods = 0x08; key = 0x1d; return true; // Cmd+Z
+    case PEN_KEY_REDO:       mods = 0x0a; key = 0x1d; return true; // Cmd+Shift+Z
+    case PEN_KEY_COPY:       mods = 0x08; key = 0x06; return true; // Cmd+C
+    case PEN_KEY_PASTE:      mods = 0x08; key = 0x19; return true; // Cmd+V
+    case PEN_KEY_SPOTLIGHT:  mods = 0x08; key = 0x2c; return true; // Cmd+Space
+    case PEN_KEY_ERASER:     mods = 0x00; key = 0x08; return true; // E
+    case PEN_KEY_BRUSH:      mods = 0x00; key = 0x05; return true; // B
+    default: return false;
+    }
+}
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+// Direct kernel observer for Xiaomi Focus Pen (0x22:0x4d80) and compatible Xiaomi
+// BLE stylus IOHIDUserDevices (e.g. Smart Pen Gen 2 discovery/fallback).
+// Reads Report 5 / Tip-Pressure and Keyboard side/focus-key elements serialized via
+// the device's own IOWorkLoop (no exclusive IOHIDInterface::open, no userland TCC).
+namespace penBle {
+constexpr unsigned kMaxDevices = 4;
+constexpr uint32_t kVendorId = 0x22;
+constexpr uint32_t kVendorIdXiaomiSig = 0x038f;
+constexpr uint32_t kVendorIdXiaomiUsb = 0x2717;
+constexpr uint32_t kProductId = SHENG_PEN_PID_FOCUS_M80P;
+constexpr uint32_t kProductIdPro = SHENG_PEN_PID_FOCUS_PRO_P81C;
+constexpr uint32_t kUsagePageKeyboard = 7;
+constexpr uint32_t kUsagePageDigitizer = 0x0d;
+constexpr uint32_t kUsageTipPressure = 0x30;
+constexpr uint32_t kUsageSideKeyA = 0x4e; // Page Down (near tip)
+constexpr uint32_t kUsageSideKeyB = 0x4b; // Page Up (near tail)
+constexpr uint32_t kUsageFocusKey = 0x6e; // F19 (top dot / P81c squeeze)
+constexpr uint32_t kUsageDoubleTap = 0x58; // P81c double-tap body gesture
+constexpr uint64_t kPressureTimeoutNs = 500000000ull;
+
+struct Slot {
+    IOHIDDevice *device;
+    IOHIDElement *report5;
+    IOHIDElement *keyA;
+    IOHIDElement *keyB;
+    IOHIDElement *keyFocus;
+    uint64_t lastReportTs;
+    uint32_t vid;
+    uint32_t pid;
+    uint32_t pressureReportId;
+    uint32_t pressureLogicalMax;
+    bool isFocusPen;
+};
+
+struct ReadState {
+    IOHIDElement *report5;
+    IOHIDElement *keyA;
+    IOHIDElement *keyB;
+    IOHIDElement *keyFocus;
+    uint32_t pid;
+    uint32_t pressureReportId;
+    uint32_t pressureLogicalMax;
+    bool isFocusPen;
+    bool hasPressure;
+    uint32_t pressure;
+    uint64_t timestamp;
+    uint32_t buttons;
+};
+
+static IOLock *gLock;
+static IONotifier *gMatchNotifier;
+static IONotifier *gTermNotifier;
+static Slot gSlots[kMaxDevices];
+static unsigned gSlotCount;
+static uint64_t gTotalReports;
+static uint64_t gLastReportTs;
+static uint32_t gLastPressure;
+static uint32_t gLastButtons;
+static uint32_t gLastVid;
+static uint32_t gLastPid;
+static uint64_t gTimeoutTicks;
+
+static IOHIDElement *asElement(OSObject *obj) {
+    return obj && obj->metaCast("IOHIDElement") ? static_cast<IOHIDElement *>(obj) : nullptr;
+}
+static IOHIDDevice *asHidDevice(IOService *svc) {
+    return svc && svc->metaCast("IOHIDDevice") ? static_cast<IOHIDDevice *>(svc) : nullptr;
+}
+static bool containsInsensitive(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return false;
+    for (const char *p = hay; *p; ++p) {
+        const char *a = p, *b = needle;
+        while (*a && *b) {
+            char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+            char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b - 'A' + 'a') : *b;
+            if (ca != cb) break;
+            ++a; ++b;
+        }
+        if (!*b) return true;
+    }
+    return false;
+}
+static bool isFocusPenBle(IOHIDDevice *device, uint32_t *vidOut, uint32_t *pidOut, bool *isFocusOut) {
+    if (!device) return false;
+    OSObject *vidObj = device->copyProperty("VendorID");
+    OSObject *pidObj = device->copyProperty("ProductID");
+    OSObject *trObj = device->copyProperty("Transport");
+    OSObject *prodObj = device->copyProperty("Product");
+    OSNumber *vid = OSDynamicCast(OSNumber, vidObj);
+    OSNumber *pid = OSDynamicCast(OSNumber, pidObj);
+    OSString *tr = OSDynamicCast(OSString, trObj);
+    OSString *prod = OSDynamicCast(OSString, prodObj);
+    bool ok = false;
+    bool focus = false;
+    uint32_t v = 0, p = 0;
+    if (vid && pid && tr &&
+        (tr->isEqualTo("Bluetooth") || tr->isEqualTo("Bluetooth Low Energy") ||
+         tr->isEqualTo("BluetoothLowEnergy"))) {
+        v = vid->unsigned32BitValue();
+        p = pid->unsigned32BitValue();
+        if (v == kVendorId && (p == kProductId || p == kProductIdPro)) {
+            ok = true;
+            focus = true;
+        } else if (v == kVendorId) {
+            ok = true;
+        } else if ((v == kVendorIdXiaomiSig || v == kVendorIdXiaomiUsb) && prod) {
+            const char *name = prod->getCStringNoCopy();
+            if (containsInsensitive(name, "pen") || containsInsensitive(name, "stylus")) ok = true;
+        }
+    }
+    if (ok) {
+        if (vidOut) *vidOut = v;
+        if (pidOut) *pidOut = p;
+        if (isFocusOut) *isFocusOut = focus;
+    }
+    OSSafeReleaseNULL(prodObj);
+    OSSafeReleaseNULL(trObj);
+    OSSafeReleaseNULL(pidObj);
+    OSSafeReleaseNULL(vidObj);
+    return ok;
+}
+static void findTipPressure(OSArray *elements, unsigned depth, IOHIDElement *&tipElem) {
+    if (!elements || depth > 8 || tipElem) return;
+    const unsigned count = elements->getCount();
+    for (unsigned i = 0; i < count && !tipElem; ++i) {
+        IOHIDElement *elem = asElement(elements->getObject(i));
+        if (!elem) continue;
+        if (elem->getUsagePage() == kUsagePageDigitizer && elem->getUsage() == kUsageTipPressure) {
+            tipElem = elem;
+            tipElem->retain();
+            return;
+        }
+        if (OSArray *children = elem->getChildElements()) findTipPressure(children, depth + 1, tipElem);
+    }
+}
+static void findKeyboardKeys(OSArray *elements, unsigned depth,
+                             IOHIDElement *&keyA, IOHIDElement *&keyB, IOHIDElement *&keyFocus,
+                             IOHIDElement *&keyDoubleTap) {
+    if (!elements || depth > 8 || (keyA && keyB && keyFocus && keyDoubleTap)) return;
+    const unsigned count = elements->getCount();
+    for (unsigned i = 0; i < count && !(keyA && keyB && keyFocus && keyDoubleTap); ++i) {
+        IOHIDElement *elem = asElement(elements->getObject(i));
+        if (!elem) continue;
+        if (elem->getUsagePage() == kUsagePageKeyboard) {
+            const uint32_t usage = elem->getUsage();
+            if (usage == kUsageSideKeyA && !keyA) { keyA = elem; keyA->retain(); }
+            else if (usage == kUsageSideKeyB && !keyB) { keyB = elem; keyB->retain(); }
+            else if (usage == kUsageFocusKey && !keyFocus) { keyFocus = elem; keyFocus->retain(); }
+            else if (usage == kUsageDoubleTap && !keyDoubleTap) { keyDoubleTap = elem; keyDoubleTap->retain(); }
+        }
+        if (OSArray *children = elem->getChildElements())
+            findKeyboardKeys(children, depth + 1, keyA, keyB, keyFocus, keyDoubleTap);
+    }
+}
+static void releaseSlot(Slot &slot) {
+    OSSafeReleaseNULL(slot.report5);
+    OSSafeReleaseNULL(slot.keyA);
+    OSSafeReleaseNULL(slot.keyB);
+    OSSafeReleaseNULL(slot.keyFocus);
+    OSSafeReleaseNULL(slot.device);
+    slot.lastReportTs = 0;
+    slot.vid = 0;
+    slot.pid = 0;
+    slot.pressureReportId = 0;
+    slot.pressureLogicalMax = 0;
+    slot.isFocusPen = false;
+}
+static bool onMatched(void *, void *, IOService *service, IONotifier *) {
+    IOHIDDevice *device = asHidDevice(service);
+    uint32_t vid = 0, pid = 0;
+    bool focusPen = false;
+    if (!isFocusPenBle(device, &vid, &pid, &focusPen)) return true;
+    IOHIDElement *report5 = nullptr;
+    IOHIDElement *keyA = nullptr;
+    IOHIDElement *keyB = nullptr;
+    IOHIDElement *keyFocus = nullptr;
+    IOHIDElement *keyDoubleTap = nullptr;
+    uint32_t pressureReportId = 0;
+    uint32_t pressureLogicalMax = 8191u;
+    if (OSObject *raw = device->copyProperty(kIOHIDInputReportElementsKey)) {
+        if (OSArray *arr = OSDynamicCast(OSArray, raw)) {
+            for (unsigned i = 0; i < arr->getCount(); ++i) {
+                IOHIDElement *elem = asElement(arr->getObject(i));
+                if (elem && elem->getReportID() == 5) {
+                    report5 = elem;
+                    report5->retain();
+                    pressureReportId = 5;
+                    break;
+                }
+            }
+        }
+        raw->release();
+    }
+    if (OSObject *raw = device->copyProperty(kIOHIDElementKey)) {
+        if (OSArray *arr = OSDynamicCast(OSArray, raw)) {
+            findKeyboardKeys(arr, 0, keyA, keyB, keyFocus, keyDoubleTap);
+            if (!keyB && keyDoubleTap) {
+                keyB = keyDoubleTap;
+                keyDoubleTap = nullptr;
+            }
+            if (!focusPen && !report5) {
+                findTipPressure(arr, 0, report5);
+                if (report5) {
+                    pressureReportId = report5->getReportID();
+                    const uint32_t lmax = report5->getLogicalMax();
+                    pressureLogicalMax = (lmax >= 255u && lmax <= 65535u) ? lmax : 4095u;
+                }
+            }
+        }
+        raw->release();
+    }
+    OSSafeReleaseNULL(keyDoubleTap);
+    IOLog("[sheng-pen-ble] matched vid=0x%x pid=0x%x focus=%u pRpt=%u lmax=%u keys=%u/%u/%u\n",
+          vid, pid, focusPen ? 1u : 0u, pressureReportId, pressureLogicalMax,
+          keyA ? 1u : 0u, keyB ? 1u : 0u, keyFocus ? 1u : 0u);
+    if (!report5 && !keyA && !keyB && !keyFocus) {
+        IOLockLock(gLock);
+        gLastVid = vid;
+        gLastPid = pid;
+        IOLockUnlock(gLock);
+        return true;
+    }
+    IOLockLock(gLock);
+    gLastVid = vid;
+    gLastPid = pid;
+    bool exists = false;
+    for (unsigned i = 0; i < gSlotCount; ++i) {
+        if (gSlots[i].device == device) { exists = true; break; }
+    }
+    if (!exists && gSlotCount < kMaxDevices) {
+        device->retain();
+        gSlots[gSlotCount++] = {device, report5, keyA, keyB, keyFocus, 0,
+                                vid, pid, pressureReportId, pressureLogicalMax, focusPen};
+        report5 = keyA = keyB = keyFocus = nullptr;
+    }
+    IOLockUnlock(gLock);
+    OSSafeReleaseNULL(report5);
+    OSSafeReleaseNULL(keyA);
+    OSSafeReleaseNULL(keyB);
+    OSSafeReleaseNULL(keyFocus);
+    return true;
+}
+static bool onTerminated(void *, void *, IOService *service, IONotifier *) {
+    IOHIDDevice *device = asHidDevice(service);
+    if (!device || !gLock) return true;
+    Slot removed = {};
+    bool found = false;
+    IOLockLock(gLock);
+    for (unsigned i = 0; i < gSlotCount; ++i) {
+        if (gSlots[i].device == device) {
+            removed = gSlots[i];
+            gSlots[i] = gSlots[--gSlotCount];
+            gSlots[gSlotCount] = {};
+            found = true;
+            break;
+        }
+    }
+    if (!gSlotCount) { gLastPressure = 0; gLastButtons = 0; }
+    IOLockUnlock(gLock);
+    if (found) releaseSlot(removed);
+    return true;
+}
+static IOReturn readDeviceAction(OSObject *, void *arg0, void *, void *, void *) {
+    auto *state = static_cast<ReadState *>(arg0);
+    if (!state) return kIOReturnBadArgument;
+    if (state->report5) {
+        const uint64_t ts = state->report5->getTimeStamp();
+        if (state->pressureReportId == 5) {
+            if (OSData *data = state->report5->getDataValue()) {
+                uint32_t value = 0;
+                if (sheng_pen_ble_decode_pressure_for_pid(state->pid, 5,
+                                                          static_cast<const uint8_t *>(data->getBytesNoCopy()),
+                                                          data->getLength(), &value)) {
+                    state->hasPressure = true;
+                    state->pressure = value;
+                    state->timestamp = ts;
+                }
+            }
+        } else {
+            const uint32_t raw = state->report5->getValue();
+            const uint32_t lmax = state->pressureLogicalMax ? state->pressureLogicalMax : 4095u;
+            uint32_t scaled = (raw >= lmax) ? 8191u : (raw * 8191u) / lmax;
+            if (scaled > 8191u) scaled = 8191u;
+            state->hasPressure = true;
+            state->pressure = scaled;
+            state->timestamp = ts;
+        }
+    }
+    if (state->keyA && state->keyA->getValue() != 0) state->buttons |= 1u;
+    if (state->keyB && state->keyB->getValue() != 0) state->buttons |= 2u;
+    if (state->keyFocus && state->keyFocus->getValue() != 0) state->buttons |= 4u;
+    return kIOReturnSuccess;
+}
+static void start() {
+    if (gLock) return;
+    gLock = IOLockAlloc();
+    if (!gLock) return;
+    nanoseconds_to_absolutetime(kPressureTimeoutNs, &gTimeoutTicks);
+    OSDictionary *matching = IOService::serviceMatching("IOHIDUserDevice");
+    if (!matching) return;
+    gMatchNotifier = IOService::addMatchingNotification(gIOMatchedNotification, matching, onMatched, nullptr, nullptr, 0);
+    gTermNotifier = IOService::addMatchingNotification(gIOTerminatedNotification, matching, onTerminated, nullptr, nullptr, 0);
+    matching->release();
+}
+static void stop() {
+    if (gMatchNotifier) { gMatchNotifier->remove(); gMatchNotifier = nullptr; }
+    if (gTermNotifier) { gTermNotifier->remove(); gTermNotifier = nullptr; }
+    if (!gLock) return;
+    Slot copy[kMaxDevices] = {};
+    unsigned count = 0;
+    IOLockLock(gLock);
+    count = gSlotCount;
+    for (unsigned i = 0; i < count; ++i) { copy[i] = gSlots[i]; gSlots[i] = {}; }
+    gSlotCount = 0;
+    gLastPressure = 0; gLastButtons = 0;
+    IOLockUnlock(gLock);
+    for (unsigned i = 0; i < count; ++i) releaseSlot(copy[i]);
+}
+static unsigned sample(uint32_t *outPressure, uint64_t *outTime, uint32_t *outButtons,
+                       uint64_t *outReports, uint64_t *outLastTs) {
+    if (!gLock) {
+        if (outPressure) *outPressure = 0;
+        if (outTime) *outTime = 0;
+        if (outButtons) *outButtons = 0;
+        if (outReports) *outReports = 0;
+        if (outLastTs) *outLastTs = 0;
+        return 0;
+    }
+    Slot local[kMaxDevices] = {};
+    unsigned count = 0;
+    IOLockLock(gLock);
+    count = gSlotCount;
+    for (unsigned i = 0; i < count; ++i) {
+        local[i] = gSlots[i];
+        if (local[i].device) local[i].device->retain();
+        if (local[i].report5) local[i].report5->retain();
+        if (local[i].keyA) local[i].keyA->retain();
+        if (local[i].keyB) local[i].keyB->retain();
+        if (local[i].keyFocus) local[i].keyFocus->retain();
+    }
+    IOLockUnlock(gLock);
+    uint32_t pressure = 0, buttons = 0;
+    uint64_t bestTs = 0;
+    bool gotPressure = false;
+    for (unsigned i = 0; i < count; ++i) {
+        IOWorkLoop *wl = local[i].device ? local[i].device->getWorkLoop() : nullptr;
+        if (!wl) continue;
+        ReadState st = {local[i].report5, local[i].keyA, local[i].keyB, local[i].keyFocus,
+                        local[i].pid, local[i].pressureReportId, local[i].pressureLogicalMax,
+                        local[i].isFocusPen, false, 0, 0, 0};
+        if (wl->runAction(&readDeviceAction, local[i].device, &st) == kIOReturnSuccess) {
+            buttons |= st.buttons;
+            if (st.hasPressure && (!gotPressure || st.timestamp >= bestTs)) {
+                gotPressure = true;
+                pressure = st.pressure;
+                bestTs = st.timestamp;
+            }
+        }
+    }
+    IOLockLock(gLock);
+    if (gotPressure && bestTs && bestTs != gLastReportTs) {
+        ++gTotalReports;
+        gLastReportTs = bestTs;
+    }
+    if (gotPressure) gLastPressure = pressure;
+    else if (!count) gLastPressure = 0;
+    gLastButtons = count ? buttons : 0;
+    const uint64_t reports = gTotalReports;
+    const uint64_t lastTs = gLastReportTs;
+    IOLockUnlock(gLock);
+    for (unsigned i = 0; i < count; ++i) releaseSlot(local[i]);
+    if (outPressure) *outPressure = gotPressure ? pressure : 0;
+    if (outTime) *outTime = gotPressure ? bestTs : 0;
+    if (outButtons) *outButtons = count ? buttons : 0;
+    if (outReports) *outReports = reports;
+    if (outLastTs) *outLastTs = lastTs;
+    return count;
+}
+} // namespace penBle
+#endif
+#endif
+
 class NativeHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeHidInput)
     IOWorkLoop *inputLoop=nullptr;
@@ -253,6 +713,146 @@ class NativeHidInput : public IOHIDDevice {
     // The digitizer is a separate service from the keyboard: backboardd matches digitizers by primary usage page/usage
     // (Digitizer/Touch Screen) and the Built-In flag, which a combined keyboard-first descriptor would not provide.
     bool touchOnly=false;
+    bool powerKeyOnly=false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    bool penOnly=false;
+    bool penPointerOnly=false;
+    uint8_t penButtonMask=0;
+    bool penPointerPositionValid=false;
+    unsigned penPointerX=0,penPointerY=0;
+    bool penScrollActive=false;
+    penMotion::Scroll penScroll;
+    penMotion::Filter penFilter;
+    bool penDigitizerScroll=false;
+    int penAnchorX=0,penAnchorY=0;
+    bool penWasContact=false;
+    int penLastContactX=0,penLastContactY=0;
+    IOTimerEventSource *penActionTimer=nullptr;
+    uint32_t penPrevButtons=0;
+    volatile uint32_t penPrevButtonsMirror=0;
+    bool penAuxRight=false,penAuxMiddle=false;
+    static IOReturn shortcutAction(OSObject *owner,void *payload,void *,void *,void *) {
+        auto *self=static_cast<NativeHidInput *>(owner);
+        const auto *sc=static_cast<const PenShortcutPayload *>(payload);
+        if(!self || !sc || !self->hasEventDriverCached())return kIOReturnNotReady;
+        unsigned char down[]={1,sc->mods,0,sc->key,0,0,0,0,0};
+        unsigned char up[]={1,0,0,0,0,0,0,0,0};
+        auto *b1=IOBufferMemoryDescriptor::withBytes(down,sizeof down,kIODirectionNone);
+        IOReturn r1=b1?self->submitReport(b1):kIOReturnNoMemory;
+        OSSafeReleaseNULL(b1);
+        auto *b2=IOBufferMemoryDescriptor::withBytes(up,sizeof up,kIODirectionNone);
+        if(b2)self->submitReport(b2);
+        OSSafeReleaseNULL(b2);
+        return r1;
+    }
+    void sendShortcut(uint8_t mods,uint8_t key) {
+        if(!inputLoop)return;
+        PenShortcutPayload sc{mods,key};
+        inputLoop->runAction(&NativeHidInput::shortcutAction,this,&sc);
+    }
+    static IOReturn penButtonAction(OSObject *owner,void *payload,void *,void *,void *) {
+        auto *self=static_cast<NativeHidInput *>(owner);
+        const auto *sample=static_cast<const PenPointerSample *>(payload);
+        const bool keepPos=sample && sample->keepPos;
+        const bool range=sample && sample->range;
+        const bool scroll=!keepPos && range && sample->scroll;
+        const bool left=keepPos?(self->penButtonMask&1u)!=0:(range && sample->contact && !scroll);
+        const bool right=sample && sample->rightBtn && !scroll;
+        const bool middle=sample && sample->middleBtn && !scroll;
+        const uint8_t nextMask=static_cast<uint8_t>((left?1u:0u)|(right?2u:0u)|(middle?4u:0u));
+        const unsigned x=(!keepPos && range && !(scroll && self->penScrollActive))?sample->x:self->penPointerX;
+        const unsigned y=(!keepPos && range && !(scroll && self->penScrollActive))?sample->y:self->penPointerY;
+        const int wheel=keepPos?0:self->penScroll.update(range?int(sample->y):0,penNowUs(),scroll,
+            native_hid_pen_options(0,false));
+        if(!keepPos && !range && !self->penButtonMask && !nextMask) {
+            self->penScrollActive=false;self->penScroll.reset();
+            return kIOReturnSuccess;
+        }
+        if(self->penPointerPositionValid && nextMask==self->penButtonMask &&
+            x==self->penPointerX && y==self->penPointerY && scroll==self->penScrollActive && !wheel)return kIOReturnSuccess;
+        unsigned char report[]={nextMask,
+            static_cast<unsigned char>(x),static_cast<unsigned char>(x>>8),
+            static_cast<unsigned char>(y),static_cast<unsigned char>(y>>8),static_cast<unsigned char>(wheel)};
+        auto *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof report,kIODirectionNone);
+        IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
+        OSSafeReleaseNULL(buffer);
+        if(result==kIOReturnSuccess) {
+            self->penButtonMask=nextMask;self->penPointerX=x;self->penPointerY=y;
+            self->penPointerPositionValid=true;
+            if(!keepPos)self->penScrollActive=scroll;
+        }
+        return result;
+    }
+    static IOReturn penAction(OSObject *owner,void *payload,void *,void *,void *) {
+        auto *self = static_cast<NativeHidInput *>(owner);
+        if (!self->hasEventDriverCached()) return kIOReturnNotReady;
+        auto *buffer = IOBufferMemoryDescriptor::withBytes(payload,10,kIODirectionNone);
+        const IOReturn result = buffer ? self->submitReport(buffer) : kIOReturnNoMemory;
+        OSSafeReleaseNULL(buffer);
+        return result;
+    }
+    void dispatchPenButtonsOnLoop(uint32_t btns, bool updateAux) {
+        const unsigned options=native_hid_pen_options(0,false);
+        const bool mapped=options==__atomic_load_n(&penKeymapOptions,__ATOMIC_ACQUIRE);
+        const uint32_t rising=btns & ~penPrevButtons;
+        penPrevButtons=btns;
+        __atomic_store_n(&penPrevButtonsMirror,btns,__ATOMIC_RELEASE);
+        if(mapped && rising) {
+            auto *kbd=__atomic_load_n(&keyboardDevice,__ATOMIC_ACQUIRE);
+            for(unsigned key=0;key<3;++key) {
+                if(!(rising & (1u<<key)))continue;
+                uint8_t mods=0,kc=0;
+                if(kbd && penShortcutForMode(pen_motion_key_mode(options,key),mods,kc))kbd->sendShortcut(mods,kc);
+            }
+        }
+        if(!updateAux)return;
+        bool rightBtn=false,middleBtn=false;
+        if(mapped) {
+            for(unsigned key=0;key<3;++key) {
+                if(!(btns & (1u<<key)))continue;
+                const unsigned mode=pen_motion_key_mode(options,key);
+                if(mode==PEN_KEY_RIGHT_CLICK)rightBtn=true;
+                else if(mode==PEN_KEY_MIDDLE_CLICK)middleBtn=true;
+            }
+        }
+        if(rightBtn!=penAuxRight || middleBtn!=penAuxMiddle) {
+            penAuxRight=rightBtn;penAuxMiddle=middleBtn;
+            if(auto *pointer=__atomic_load_n(&penPointerDevice,__ATOMIC_ACQUIRE)) {
+                PenPointerSample sample{0,0,false,false,false,rightBtn,middleBtn,true};
+                pointer->inputLoop->runAction(&NativeHidInput::penButtonAction,pointer,&sample);
+            }
+        }
+    }
+    static IOReturn penButtonsSyncAction(OSObject *owner,void *arg,void *,void *,void *) {
+        auto *self=static_cast<NativeHidInput *>(owner);
+        if(!self)return kIOReturnBadArgument;
+        self->dispatchPenButtonsOnLoop(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg)),false);
+        return kIOReturnSuccess;
+    }
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+    static void penActionTick(OSObject *owner,IOTimerEventSource *source) {
+        auto *self=OSDynamicCast(NativeHidInput,owner);
+        if(!self)return;
+        uint32_t btns=0;
+        const unsigned attached=penBle::sample(nullptr,nullptr,&btns,nullptr,nullptr);
+        if(!attached) {
+            self->penPrevButtons=0;
+            __atomic_store_n(&self->penPrevButtonsMirror,0u,__ATOMIC_RELEASE);
+            if(self->penAuxRight || self->penAuxMiddle) {
+                self->penAuxRight=self->penAuxMiddle=false;
+                if(auto *pointer=__atomic_load_n(&penPointerDevice,__ATOMIC_ACQUIRE)) {
+                    PenPointerSample sample{0,0,false,false,false,false,false,true};
+                    pointer->inputLoop->runAction(&NativeHidInput::penButtonAction,pointer,&sample);
+                }
+            }
+            source->setTimeoutMS(500);
+            return;
+        }
+        self->dispatchPenButtonsOnLoop(btns,true);
+        source->setTimeoutMS(15);
+    }
+#endif
+#endif
     bool eventDriverFound=false;
     IOReturn submitReport(IOMemoryDescriptor *report) {
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
@@ -262,9 +862,12 @@ class NativeHidInput : public IOHIDDevice {
 #endif
     }
     uint32_t lastSeq=0;
+    // Atomic mirror of whether any prevIds[] slot is currently active, checked lock-free in touchNotify.
+    volatile uint32_t hasActiveSlots=0;
     // Fingers sent as down in the previous report; a vanished identifier gets one explicit tip-up report.
     int prevIds[TOUCH_FINGERS]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     int prevX[TOUCH_FINGERS]={},prevY[TOUCH_FINGERS]={};
+    bool touchRetry=false;
     static unsigned transformCoordinate(int value,int maximum) {
         if(value<0)value=0;if(value>=maximum)value=maximum-1;
         return (unsigned)((long long)value*32767/(maximum-1));
@@ -273,7 +876,10 @@ class NativeHidInput : public IOHIDDevice {
     // watching the seqlock any more (it woke the work loop every 8 ms for nothing).
     static void touchNotify(void *context) {
         NativeHidInput *self=static_cast<NativeHidInput *>(context);
-        if(self && self->inputLoop)self->inputLoop->runAction(&NativeHidInput::touchAction,self);
+        if(!self || !self->inputLoop)return;
+        if(__atomic_load_n(&native_touch_count,__ATOMIC_ACQUIRE)==0 &&
+           !__atomic_load_n(&self->hasActiveSlots,__ATOMIC_ACQUIRE))return;
+        self->inputLoop->runAction(&NativeHidInput::touchAction,self);
     }
     static IOReturn touchAction(OSObject *owner,void *,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
@@ -286,25 +892,16 @@ class NativeHidInput : public IOHIDDevice {
         uint32_t before=native_touch_seq;
         if((before&1) || before==self->lastSeq)return;
         __asm__ volatile("dmb ish":::"memory");
-        unsigned count=native_touch_count;if(count>TOUCH_FINGERS)count=TOUCH_FINGERS;
-        int ids[TOUCH_FINGERS],xs[TOUCH_FINGERS],ys[TOUCH_FINGERS];
+        const unsigned inputSlots=sizeof(native_touch_ids)/sizeof(native_touch_ids[0]);
+        unsigned count=native_touch_count;if(count>inputSlots)count=inputSlots;
+        int ids[inputSlots],xs[inputSlots],ys[inputSlots];
         for(unsigned i=0;i<count;++i){ids[i]=native_touch_ids[i];xs[i]=native_touch_xs[i];ys[i]=native_touch_ys[i];}
         __asm__ volatile("dmb ish":::"memory");
-        if(native_touch_seq!=before)return;      // torn read: retry on the next tick
-        self->lastSeq=before;
+        if(native_touch_seq!=before)return;      // torn read: retry on next notify or tick
         // Sizes follow the axis maxima of the touch core: 30480 long, 20320 short, mapped to the same 0..32767 range.
         unsigned char report[1+TOUCH_FINGERS*6+1]={3};
         unsigned slot=0;
         int nextIds[TOUCH_FINGERS],nextX[TOUCH_FINGERS],nextY[TOUCH_FINGERS];
-        for(unsigned i=0;i<count && slot<TOUCH_FINGERS;++i,++slot) {
-            unsigned x=transformCoordinate(xs[i],30480),y=transformCoordinate(ys[i],20320);
-            unsigned char *f=report+1+slot*6;
-            f[0]=3;f[1]=(unsigned char)(ids[i]&0xff);f[2]=(unsigned char)x;f[3]=(unsigned char)(x>>8);f[4]=(unsigned char)y;f[5]=(unsigned char)(y>>8);   // tip, valid
-            nextIds[slot]=ids[i];nextX[slot]=(int)x;nextY[slot]=(int)y;
-        }
-        const unsigned downCount=slot;
-        if(downCount>=2)edge::native_touch_hid_multi[0]=edge::native_touch_hid_multi[0]+1;
-        if(downCount>edge::native_touch_hid_multi[1])edge::native_touch_hid_multi[1]=downCount;
         // Identifiers that were down and are gone: tip up at the last known position. They are matched by identifier, not by slot:
         // the producer packs its fingers, so when one lifts the others move down a slot and a slot match would lift a finger still
         // down and leave the lifted one stuck.
@@ -312,7 +909,7 @@ class NativeHidInput : public IOHIDDevice {
             const int id=self->prevIds[j];
             if(id<0)continue;
             bool kept=false;
-            for(unsigned i=0;i<downCount && !kept;++i)kept=(ids[i]&0xff)==(id&0xff);
+            for(unsigned i=0;i<count && !kept;++i)kept=ids[i]>=0 && (ids[i]&0xff)==(id&0xff);
             if(kept || slot>=TOUCH_FINGERS)continue;
             unsigned char *f=report+1+slot*6;
             f[0]=2;f[1]=(unsigned char)(id&0xff);   // tip up, valid
@@ -320,15 +917,42 @@ class NativeHidInput : public IOHIDDevice {
             f[4]=(unsigned char)self->prevY[j];f[5]=(unsigned char)(self->prevY[j]>>8);
             ++slot;edge::native_touch_hid_multi[2]=edge::native_touch_hid_multi[2]+1;
         }
-        for(unsigned j=0;j<TOUCH_FINGERS;++j) {
-            self->prevIds[j]=j<downCount?nextIds[j]:-1;
-            if(j<downCount){self->prevX[j]=nextX[j];self->prevY[j]=nextY[j];}
+        unsigned downCount=0;
+        for(unsigned pass=0;pass<2;++pass) {
+            for(unsigned i=0;i<count && slot<TOUCH_FINGERS;++i) {
+                if(ids[i]<0)continue;
+                bool dup=false;
+                for(unsigned k=0;k<downCount && !dup;++k)dup=(nextIds[k]&0xff)==(ids[i]&0xff);
+                if(dup)continue;
+                bool previouslyDown=false;
+                for(unsigned j=0;j<TOUCH_FINGERS && !previouslyDown;++j)
+                    previouslyDown=self->prevIds[j]>=0 && (ids[i]&0xff)==(self->prevIds[j]&0xff);
+                if(previouslyDown!=(pass==0))continue;
+                unsigned x=transformCoordinate(xs[i],30480),y=transformCoordinate(ys[i],20320);
+                unsigned char *f=report+1+slot*6;
+                f[0]=3;f[1]=(unsigned char)(ids[i]&0xff);f[2]=(unsigned char)x;f[3]=(unsigned char)(x>>8);f[4]=(unsigned char)y;f[5]=(unsigned char)(y>>8);
+                nextIds[downCount]=ids[i];nextX[downCount]=(int)x;nextY[downCount]=(int)y;
+                ++slot;++downCount;
+            }
         }
-        if(!slot)return;
+        __atomic_store_n(&self->hasActiveSlots,downCount>0?1u:0u,__ATOMIC_RELEASE);
+        if(downCount>=2)edge::native_touch_hid_multi[0]=edge::native_touch_hid_multi[0]+1;
+        if(downCount>edge::native_touch_hid_multi[1])edge::native_touch_hid_multi[1]=downCount;
+        if(!slot){self->lastSeq=before;self->touchRetry=false;return;}
         report[1+TOUCH_FINGERS*6]=(unsigned char)slot;
         IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);
         IOReturn result=buffer?self->submitReport(buffer):kIOReturnNoMemory;
         OSSafeReleaseNULL(buffer);
+        if(result==kIOReturnSuccess) {
+            self->lastSeq=before;
+            self->touchRetry=false;
+            for(unsigned j=0;j<TOUCH_FINGERS;++j) {
+                self->prevIds[j]=j<downCount?nextIds[j]:-1;
+                if(j<downCount){self->prevX[j]=nextX[j];self->prevY[j]=nextY[j];}
+            }
+        } else {
+            self->touchRetry=true;
+        }
         native_hid_input_observed(6,result);
         native_touch_hid_reports=native_touch_hid_reports+1;
     }
@@ -373,6 +997,7 @@ class NativeHidInput : public IOHIDDevice {
     static void tick(OSObject *owner,IOTimerEventSource *source) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
         native_hid_live_checkpoint(self);
+        if(self->touchRetry)self->touchSend();
         if(self->touchOnly){source->setTimeoutMS(1000);return;}
         if(!self->down && !hasEventDriver(self,4)) {
             native_hid_input_observed(3,0);
@@ -393,11 +1018,109 @@ class NativeHidInput : public IOHIDDevice {
     }
 public:
     void setTouchOnly() {touchOnly=true;}
+    void setPowerKeyOnly() {powerKeyOnly=true;}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    void setPenOnly() {penOnly=true;}
+    void setPenPointerOnly() {penPointerOnly=true;}
+    bool sendPen(int x,int y,unsigned pressure,unsigned flags,int tx,int ty) {
+        x = transformCoordinate(x,30480);
+        y = transformCoordinate(y,20320);
+        penFilter.update(x,y,penNowUs(),(native_hid_pen_options(0,false)>>13)&3u,(flags&1)!=0);
+        const unsigned options=native_hid_pen_options(0,false);
+        const unsigned rawButtons=(flags>>2)&7u;
+        const bool mapped=options==__atomic_load_n(&penKeymapOptions,__ATOMIC_ACQUIRE);
+        if((flags&1) && mapped && inputLoop && rawButtons!=__atomic_load_n(&penPrevButtonsMirror,__ATOMIC_ACQUIRE)) {
+            inputLoop->runAction(&NativeHidInput::penButtonsSyncAction,this,
+                                 reinterpret_cast<void *>(uintptr_t(rawButtons)));
+        }
+        bool scroll=false,rightBtn=false,middleBtn=false;
+        if((flags&1) && mapped) {
+            for(unsigned key=0;key<3;++key) {
+                if(!(rawButtons & (1u<<key)))continue;
+                const unsigned mode=pen_motion_key_mode(options,key);
+                if(mode==PEN_KEY_SCROLL)scroll=true;
+                else if(mode==PEN_KEY_RIGHT_CLICK)rightBtn=true;
+                else if(mode==PEN_KEY_MIDDLE_CLICK)middleBtn=true;
+            }
+        }
+        const bool inRange=(flags&1)!=0;
+        const bool contact=(flags&3)==3 && pressure>0;
+        const bool lifting=penWasContact && (!contact || scroll || !inRange);
+        if(contact && !scroll) {
+            penLastContactX=x;
+            penLastContactY=y;
+            penWasContact=true;
+        } else if(lifting) {
+            // Close strokes and clicks at the exact final contact point rather than
+            // the shifted post-lift hover coordinate (adapted from NativeFocusPenPro).
+            x=penLastContactX;
+            y=penLastContactY;
+            penWasContact=false;
+        } else if(!inRange) {
+            penWasContact=false;
+        }
+        const int pointerX=x,pointerY=y;
+        auto *pointer=__atomic_load_n(&penPointerDevice,__ATOMIC_ACQUIRE);
+        if(pointer && (contact || rightBtn || middleBtn) && !scroll) {
+            // While the companion Mouse service holds Left/Right/Middle button,
+            // keep the Digitizer silent so it does not move the cursor first
+            // and zero out drag deltas in WindowServer.
+            penAnchorX=x;penAnchorY=y;penDigitizerScroll=false;
+            PenPointerSample sample{static_cast<unsigned>(pointerX),static_cast<unsigned>(pointerY),
+                true,contact,false,rightBtn,middleBtn,false};
+            return pointer->inputLoop->runAction(&NativeHidInput::penButtonAction,pointer,
+                &sample) == kIOReturnSuccess;
+        }
+        if(scroll && penDigitizerScroll) {x=penAnchorX;y=penAnchorY;}
+        else {penAnchorX=x;penAnchorY=y;}
+        penDigitizerScroll=scroll;
+        const unsigned digitizerFlags=scroll?(flags&~30u):(flags&~28u);
+        const unsigned digitizerPressure=scroll?0:pressure;
+        unsigned char report[] = {4, (unsigned char)digitizerFlags, (unsigned char)x, (unsigned char)(x>>8),
+            (unsigned char)y, (unsigned char)(y>>8), (unsigned char)digitizerPressure,
+            (unsigned char)(digitizerPressure>>8), (unsigned char)tx, (unsigned char)ty};
+        if(pointer) {
+            // Release any held pointer button before Digitizer resumes hover or
+            // scroll reports, avoiding an interleaved MouseMoved before MouseUp.
+            PenPointerSample sample{static_cast<unsigned>(pointerX),static_cast<unsigned>(pointerY),
+                inRange,false,scroll,false,false,false};
+            pointer->inputLoop->runAction(&NativeHidInput::penButtonAction,pointer,&sample);
+        }
+        return inputLoop->runAction(&NativeHidInput::penAction,this,report) == kIOReturnSuccess;
+    }
+#endif
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
-    OSString *newTransportString() const override {return OSString::withCString(touchOnly?"SPI":"Virtual");}
-    OSString *newProductString() const override {return OSString::withCString(touchOnly?"Offline touch digitizer":"Offline HID input probe");}
+    OSString *newTransportString() const override {
+        if (powerKeyOnly) return OSString::withCString("SPMI");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penOnly || penPointerOnly) return OSString::withCString("SPI");
+#endif
+        return OSString::withCString(touchOnly?"SPI":"Virtual");
+    }
+    OSString *newProductString() const override {
+        if (powerKeyOnly) return OSString::withCString("Native Consumer Power/Volume Keys");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penOnly) return OSString::withCString("Sheng Focus Pen Digitizer");
+        if (penPointerOnly) return OSString::withCString("Sheng Focus Pen Contact");
+#endif
+        return OSString::withCString(touchOnly?"Offline touch digitizer":"Offline HID input probe");
+    }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if(!out)return kIOReturnBadArgument;
+        if (powerKeyOnly) {
+            *out = IOBufferMemoryDescriptor::withBytes(powerKeyDescriptor,sizeof powerKeyDescriptor,kIODirectionNone);
+            return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+        }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penPointerOnly) {
+            *out=IOBufferMemoryDescriptor::withBytes(penPointerDescriptor,sizeof penPointerDescriptor,kIODirectionNone);
+            return *out?kIOReturnSuccess:kIOReturnNoMemory;
+        }
+        if (penOnly) {
+            *out = IOBufferMemoryDescriptor::withBytes(penDescriptor,sizeof penDescriptor,kIODirectionNone);
+            return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+        }
+#endif
         unsigned char combined[sizeof(descriptor)+sizeof(touchDescriptor)];
         size_t size;
         if(touchOnly){size=sizeof(touchDescriptor);memcpy(combined,touchDescriptor,size);}
@@ -444,6 +1167,59 @@ public:
         // Request the normal generic HID event personality for this owned
         // keyboard. This is a matching property, not a client entitlement.
         if(!setProperty("HIDDefaultBehavior",true))return false;
+        if (powerKeyOnly) {
+            // Dedicated Consumer Control (0x0C/0x01) service matching in-kernel
+            // IOHIDEventDriver (IOProbeScore = 50000) so physical Power/Volume
+            // single-press wake/lock works without DriverKit swallowing it.
+            if (!setProperty("Built-In",true) ||
+                !setProperty("PrimaryUsagePage",(unsigned long long)0x0c,32) ||
+                !setProperty("PrimaryUsage",(unsigned long long)0x01,32) ||
+                !setProperty("IOProbeScore",(unsigned long long)50000,32)) return false;
+            if (!IOHIDDevice::start(provider)) return false;
+            if (&native_buttons_set_sink) native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
+            return true;
+        }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penPointerOnly) {
+            if(!setProperty("Built-In",true) || !IOHIDDevice::start(provider))return false;
+            retain(); __atomic_store_n(&penPointerDevice,this,__ATOMIC_RELEASE);
+            return true;
+        }
+        if (penOnly) {
+            setProperty("Built-In",true);
+            setProperty("DisplayIntegrated",true);
+            // A single macOS stylus uses the tablet path, which preserves tip
+            // pressure and maps Tip Switch to the primary pointer button.
+            // Collection dispatch is for the separate multi-finger device.
+            if (!setProperty("DigitizerCollectionDispatch",false)) return false;
+            // Apple defaults this service threshold to 75 percent, which
+            // suppresses ordinary light pen contact. Contact is already gated
+            // by the real BLE pressure and THP range; zero pressure stays hover.
+            if (!setProperty("DigitizerTipThreshold",(unsigned long long)0,32)) return false;
+            OSDictionary *penProperties=OSDictionary::withCapacity(1);
+            OSNumber *threshold=OSNumber::withNumber((unsigned long long)0,32);
+            if (!penProperties || !threshold) {
+                OSSafeReleaseNULL(penProperties); OSSafeReleaseNULL(threshold); return false;
+            }
+            penProperties->setObject("DigitizerTipThreshold",threshold);
+            bool published=setProperty("HIDEventServiceProperties",penProperties);
+            threshold->release(); penProperties->release();
+            if (!published) return false;
+            publishContainerID();
+            if (!IOHIDDevice::start(provider)) return false;
+            // Like the board's other offline HID sink, this device is owned for the boot.
+            retain();
+            __atomic_store_n(&penDevice,this,__ATOMIC_RELEASE);
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+            penBle::start();
+            penActionTimer=IOTimerEventSource::timerEventSource(this,penActionTick);
+            if(penActionTimer && inputLoop->addEventSource(penActionTimer)==kIOReturnSuccess)
+                penActionTimer->setTimeoutMS(250);
+            else OSSafeReleaseNULL(penActionTimer);
+#endif
+            return true;
+        }
+#endif
         unsigned touch=0;
         touchEnabled=PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;
         // DigitizerCollectionDispatch: IOHIDEventDriver (setDigitizerProperties) reads it up the service plane and then sends each
@@ -465,11 +1241,35 @@ public:
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
         }
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(&NativeHidInput::buttonsNotify,this);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if(!touchOnly && !powerKeyOnly && !penOnly && !penPointerOnly)
+            __atomic_store_n(&keyboardDevice,this,__ATOMIC_RELEASE);
+#endif
         setProperty("OfflineInputProbe",true);
         native_hid_input_observed(2,0);
         timer->setTimeoutMS(1000);return true;
     }
     void stop(IOService *provider) override {
+        if (powerKeyOnly) {
+            if (&native_buttons_set_sink) native_buttons_set_sink(nullptr,nullptr);
+            IOHIDDevice::stop(provider);
+            return;
+        }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if(!touchOnly && !powerKeyOnly && !penOnly && !penPointerOnly)
+            __atomic_store_n(&keyboardDevice,(NativeHidInput *)nullptr,__ATOMIC_RELEASE);
+        if (penOnly) {
+            if(penActionTimer){penActionTimer->cancelTimeout();inputLoop->removeEventSource(penActionTimer);OSSafeReleaseNULL(penActionTimer);}
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+            penBle::stop();
+#endif
+            __atomic_store_n(&penDevice,(NativeHidInput *)nullptr,__ATOMIC_RELEASE);
+        }
+        if (penPointerOnly) {
+            inputLoop->runAction(&NativeHidInput::penButtonAction,this,nullptr);
+            __atomic_store_n(&penPointerDevice,(NativeHidInput *)nullptr,__ATOMIC_RELEASE);
+        }
+#endif
         if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
@@ -480,3 +1280,66 @@ public:
 OSDefineMetaClassAndStructors(NativeHidInput,IOHIDDevice)
 extern "C" IOService *native_hid_input_allocate(void) {return new NativeHidInput;}
 extern "C" IOService *native_hid_touch_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setTouchOnly();return device;}
+extern "C" IOService *native_hid_power_key_allocate(void) {NativeHidInput *device=new NativeHidInput;if(device)device->setPowerKeyOnly();return device;}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" IOService *native_hid_pen_allocate(void) {
+    auto *device = new NativeHidInput;
+    if (device) device->setPenOnly();
+    return device;
+}
+extern "C" IOService *native_hid_pen_pointer_allocate(void) {
+    auto *device=new NativeHidInput;
+    if(device)device->setPenPointerOnly();
+    return device;
+}
+extern "C" bool native_hid_pen_report(int x,int y,unsigned pressure,unsigned flags,int tx,int ty) {
+    auto *device = __atomic_load_n(&penDevice,__ATOMIC_ACQUIRE);
+    return device && device->sendPen(x,y,pressure,flags,tx,ty);
+}
+extern "C" bool native_hid_pen_ble_sample(uint32_t *pressure, uint64_t *pressureTime, uint32_t *buttons) {
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+    return penBle::sample(pressure, pressureTime, buttons, nullptr, nullptr) > 0;
+#else
+    if (pressure) *pressure = 0;
+    if (pressureTime) *pressureTime = 0;
+    if (buttons) *buttons = 0;
+    return false;
+#endif
+}
+extern "C" void native_hid_pen_ble_last_id(uint32_t *vid, uint32_t *pid) {
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+    uint32_t v = 0, p = 0;
+    if (penBle::gLock) {
+        IOLockLock(penBle::gLock);
+        v = penBle::gLastVid;
+        p = penBle::gLastPid;
+        IOLockUnlock(penBle::gLock);
+    }
+    if (vid) *vid = v;
+    if (pid) *pid = p;
+#else
+    if (vid) *vid = 0;
+    if (pid) *pid = 0;
+#endif
+}
+extern "C" void native_hid_pen_ble_telemetry(uint64_t out[6]) {
+    if (!out) return;
+    out[0] = 1;
+#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
+    uint32_t pressure = 0, buttons = 0;
+    uint64_t ts = 0, reports = 0, lastTs = 0;
+    const unsigned attached = penBle::sample(&pressure, &ts, &buttons, &reports, &lastTs);
+    const uint64_t now = mach_absolute_time();
+    const uint32_t fresh = sheng_pen_ble_fresh_pressure(pressure, ts, now, penBle::gTimeoutTicks);
+    uint64_t lastNs = 0;
+    if (lastTs) absolutetime_to_nanoseconds(lastTs, &lastNs);
+    out[1] = attached;
+    out[2] = fresh;
+    out[3] = buttons;
+    out[4] = reports;
+    out[5] = lastNs / 1000000ull;
+#else
+    out[1] = out[2] = out[3] = out[4] = out[5] = 0;
+#endif
+}
+#endif
