@@ -280,6 +280,8 @@ int main(void) {
     uint32_t btns = 0, key = 0;
     assert(pen_ble_profile_decode_buttons(cp, c_r3, sizeof c_r3, &btns, &key) == 1);
     assert(btns == (SHENG_PEN_BTN_LOWER | SHENG_PEN_BTN_UPPER));
+    assert(pen_ble_profile_is_suppressed_src(cp, 0x70000004full));
+    assert(!pen_ble_profile_is_suppressed_src(cp, 0x700000004ull));
 
     printf("PASS: PenBleProfile.h C11 extensible profile tests\n");
     return 0;

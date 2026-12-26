@@ -14,6 +14,8 @@
 extern "C" {
 #endif
 
+#define PEN_KEY_SUPPRESS_DST_NONE 0x700000000ull
+
 /*
  * To add support for another BLE stylus model or hardware revision:
  *   1. Append a new entry to kPenBleProfiles[] below with its VendorID,
@@ -84,6 +86,18 @@ static inline const PenBleProfile *pen_ble_profile_match(uint32_t vendor_id,
                                                          uint32_t product_id) {
     return pen_ble_profile_match_in(kPenBleProfiles, PEN_BLE_PROFILE_COUNT,
                                     vendor_id, product_id);
+}
+
+static inline uint64_t pen_ble_profile_suppress_src(uint8_t usage) {
+    return usage ? (0x700000000ull | (uint64_t)usage) : 0ull;
+}
+
+static inline bool pen_ble_profile_is_suppressed_src(const PenBleProfile *profile,
+                                                     uint64_t src) {
+    if (!profile || !src) return false;
+    return (profile->key_lower_usage && src == pen_ble_profile_suppress_src(profile->key_lower_usage)) ||
+           (profile->key_upper_usage && src == pen_ble_profile_suppress_src(profile->key_upper_usage)) ||
+           (profile->key_focus_usage && src == pen_ble_profile_suppress_src(profile->key_focus_usage));
 }
 
 static inline int pen_ble_profile_decode_pressure(const PenBleProfile *profile,

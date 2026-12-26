@@ -308,7 +308,8 @@ struct PenPointerSample { unsigned x, y; bool range, contact; };
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
 // Pure-kernel observer for BLE stylus IOHIDUserDevice instances defined in
 // kPenBleProfiles[] (PenBleProfile.h): workloop-serialized reads of live
-// pressure and button input reports from kIOHIDInputReportElementsKey.
+// pressure and button input reports from kIOHIDInputReportElementsKey, plus
+// kernel-side HIDKeyboardModifierMappingPairs suppression for pen keys.
 namespace penBle {
 constexpr unsigned kMaxDevices = 4;
 constexpr uint64_t kPressureTimeoutNs = 500000000ull;
@@ -342,6 +343,7 @@ struct ReadState {
 static IOLock *gLock;
 static IONotifier *gMatchNotifier;
 static IONotifier *gTermNotifier;
+static IONotifier *gEventMatchNotifier;
 static Slot gSlots[kMaxDevices];
 static unsigned gSlotCount;
 static uint64_t gTimeoutTicks;
@@ -355,6 +357,74 @@ static IOHIDElement *asElement(OSObject *obj) {
 }
 static IOHIDDevice *asHidDevice(IOService *svc) {
     return svc && svc->metaCast("IOHIDDevice") ? static_cast<IOHIDDevice *>(svc) : nullptr;
+}
+static OSDictionary *makeKeyMapPair(uint64_t src, uint64_t dst) {
+    OSDictionary *pair = OSDictionary::withCapacity(2);
+    OSNumber *srcNum = OSNumber::withNumber(src, 64);
+    OSNumber *dstNum = OSNumber::withNumber(dst, 64);
+    if (!pair || !srcNum || !dstNum) {
+        OSSafeReleaseNULL(pair);
+        OSSafeReleaseNULL(srcNum);
+        OSSafeReleaseNULL(dstNum);
+        return nullptr;
+    }
+    const bool ok = pair->setObject("HIDKeyboardModifierMappingSrc", srcNum) &&
+                    pair->setObject("HIDKeyboardModifierMappingDst", dstNum);
+    srcNum->release();
+    dstNum->release();
+    if (!ok) OSSafeReleaseNULL(pair);
+    return pair;
+}
+static void installKeySuppression(IORegistryEntry *entry, const PenBleProfile *profile) {
+    if (!entry || !profile) return;
+    OSDictionary *props = nullptr;
+    if (OSObject *raw = entry->copyProperty("HIDEventServiceProperties")) {
+        if (OSDictionary *dict = OSDynamicCast(OSDictionary, raw))
+            props = OSDynamicCast(OSDictionary, dict->copyCollection());
+        raw->release();
+    }
+    if (!props) props = OSDictionary::withCapacity(2);
+    if (!props) return;
+    OSArray *merged = OSArray::withCapacity(8);
+    if (!merged) { props->release(); return; }
+    if (OSArray *existing = OSDynamicCast(OSArray, props->getObject("HIDKeyboardModifierMappingPairs"))) {
+        const unsigned count = existing->getCount();
+        for (unsigned i = 0; i < count; ++i) {
+            OSDictionary *item = OSDynamicCast(OSDictionary, existing->getObject(i));
+            if (!item) continue;
+            OSNumber *srcNum = OSDynamicCast(OSNumber, item->getObject("HIDKeyboardModifierMappingSrc"));
+            if (srcNum && pen_ble_profile_is_suppressed_src(profile, srcNum->unsigned64BitValue())) continue;
+            merged->setObject(item);
+        }
+    }
+    const uint64_t srcKeys[3] = {
+        pen_ble_profile_suppress_src(profile->key_lower_usage),
+        pen_ble_profile_suppress_src(profile->key_upper_usage),
+        pen_ble_profile_suppress_src(profile->key_focus_usage),
+    };
+    bool ok = true;
+    for (unsigned i = 0; i < 3u && ok; ++i) {
+        if (!srcKeys[i]) continue;
+        OSDictionary *pair = makeKeyMapPair(srcKeys[i], PEN_KEY_SUPPRESS_DST_NONE);
+        if (!pair || !merged->setObject(pair)) ok = false;
+        OSSafeReleaseNULL(pair);
+    }
+    if (ok && props->setObject("HIDKeyboardModifierMappingPairs", merged))
+        entry->setProperty("HIDEventServiceProperties", props);
+    merged->release();
+    props->release();
+}
+static void suppressChildEventServices(IORegistryEntry *parent, const PenBleProfile *profile, unsigned depth) {
+    if (!parent || !profile || !depth) return;
+    OSIterator *it = parent->getChildIterator(gIOServicePlane);
+    if (!it) return;
+    while (OSObject *obj = it->getNextObject()) {
+        IORegistryEntry *child = OSDynamicCast(IORegistryEntry, obj);
+        if (!child) continue;
+        if (child->metaCast("IOHIDEventService")) installKeySuppression(child, profile);
+        else suppressChildEventServices(child, profile, depth - 1);
+    }
+    it->release();
 }
 static const PenBleProfile *matchProfile(IOHIDDevice *device, uint32_t *vidOut, uint32_t *pidOut) {
     if (!device) return nullptr;
@@ -414,6 +484,10 @@ static bool onMatched(void *, void *, IOService *service, IONotifier *) {
         }
         raw->release();
     }
+    if (buttonReport) {
+        installKeySuppression(device, profile);
+        suppressChildEventServices(device, profile, 4);
+    }
     IOLog("[sheng-pen-ble] matched %s vid=0x%x pid=0x%x p=%u b=%u\n",
           profile->name, vid, pid, pressureReport ? 1u : 0u, buttonReport ? 1u : 0u);
     IOLockLock(gLock);
@@ -435,6 +509,19 @@ static bool onMatched(void *, void *, IOService *service, IONotifier *) {
     IOLockUnlock(gLock);
     OSSafeReleaseNULL(pressureReport);
     OSSafeReleaseNULL(buttonReport);
+    return true;
+}
+static bool onEventServiceMatched(void *, void *, IOService *service, IONotifier *) {
+    if (!service || !service->metaCast("IOHIDEventService")) return true;
+    IOService *ancestor = service;
+    for (unsigned depth = 0; ancestor && depth < 4; ++depth) {
+        ancestor = ancestor->getProvider();
+        if (IOHIDDevice *device = asHidDevice(ancestor)) {
+            if (const PenBleProfile *profile = matchProfile(device, nullptr, nullptr))
+                installKeySuppression(service, profile);
+            break;
+        }
+    }
     return true;
 }
 static bool onTerminated(void *, void *, IOService *service, IONotifier *) {
@@ -513,8 +600,14 @@ static void start() {
     gMatchNotifier = IOService::addMatchingNotification(gIOMatchedNotification, matching, onMatched, nullptr, nullptr, 0);
     gTermNotifier = IOService::addMatchingNotification(gIOTerminatedNotification, matching, onTerminated, nullptr, nullptr, 0);
     matching->release();
+    if (OSDictionary *eventMatching = IOService::serviceMatching("IOHIDEventService")) {
+        gEventMatchNotifier = IOService::addMatchingNotification(
+            gIOMatchedNotification, eventMatching, onEventServiceMatched, nullptr, nullptr, 0);
+        eventMatching->release();
+    }
 }
 static void stop() {
+    if (gEventMatchNotifier) { gEventMatchNotifier->remove(); gEventMatchNotifier = nullptr; }
     if (gMatchNotifier) { gMatchNotifier->remove(); gMatchNotifier = nullptr; }
     if (gTermNotifier) { gTermNotifier->remove(); gTermNotifier = nullptr; }
     if (!gLock) return;
