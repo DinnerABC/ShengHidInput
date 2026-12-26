@@ -234,3 +234,57 @@ with tempfile.TemporaryDirectory() as tmp:
         check=True,
     )
     subprocess.run([str(cpp_exe)], check=True)
+
+    profile_harness = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "PenBleProfile.h"
+
+int main(void) {
+    const PenBleProfile *m80p = pen_ble_profile_match(0x0022u, 0x4d80u);
+    const PenBleProfile *p81c = pen_ble_profile_match(0x0022u, 0x4d81u);
+    assert(m80p != NULL && p81c != NULL);
+    assert(pen_ble_profile_match(0x1234u, 0x5678u) == NULL);
+
+    /* Unprefixed 14-byte M80p payload whose pressure low byte is 0x05 (261 = 0x0105) */
+    uint8_t r5_14[14] = {0x05, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t p = 0, raw = 0;
+    assert(pen_ble_profile_decode_pressure(m80p, 5u, r5_14, sizeof r5_14, &p, &raw) == 1);
+    assert(raw == 261u && p == 261u);
+
+    /* Prefixed 15-byte P81c max pressure (16383 -> 8191) */
+    uint8_t r5_15[15] = {0x05, 0xff, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    assert(pen_ble_profile_decode_pressure(p81c, 5u, r5_15, sizeof r5_15, &p, &raw) == 1);
+    assert(raw == 16383u && p == 8191u);
+
+    /* Custom future stylus profile (4095 max, Report 7 pressure, Report 3 buttons) */
+    const PenBleProfile custom[2] = {
+        kPenBleProfiles[0],
+        {"Custom Pen 4096", 0x2717u, 0x9001u, 7u, 10u, 4095u, 3u, 0x4fu, 0x50u, 0u},
+    };
+    const PenBleProfile *cp = pen_ble_profile_match_in(custom, 2u, 0x2717u, 0x9001u);
+    assert(cp != NULL);
+    uint8_t c_r7[3] = {0x07, 0xff, 0x0f};
+    assert(pen_ble_profile_decode_pressure(cp, 7u, c_r7, sizeof c_r7, &p, &raw) == 1);
+    assert(raw == 4095u && p == 8191u);
+    uint8_t c_r3[3] = {0x03, 0x4fu, 0x50u};
+    uint32_t btns = 0, key = 0;
+    assert(pen_ble_profile_decode_buttons(cp, c_r3, sizeof c_r3, &btns, &key) == 1);
+    assert(btns == (SHENG_PEN_BTN_LOWER | SHENG_PEN_BTN_UPPER));
+    assert(pen_ble_profile_is_suppressed_src(cp, 0x70000004full));
+    assert(!pen_ble_profile_is_suppressed_src(cp, 0x700000004ull));
+
+    printf("PASS: PenBleProfile.h C11 extensible profile tests\n");
+    return 0;
+}
+"""
+    prof_src = tmp_path / "test_pen_profile.c"
+    prof_exe = tmp_path / "test_pen_profile"
+    prof_src.write_text(profile_harness, encoding="utf-8")
+    subprocess.run(
+        [cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic",
+         "-I", str(ROOT), str(prof_src), "-o", str(prof_exe)],
+        check=True,
+    )
+    subprocess.run([str(prof_exe)], check=True)

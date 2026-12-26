@@ -25,6 +25,7 @@
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
 #include "PenBlePressure.h"
+#include "PenBleProfile.h"
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
 #include <IOKit/hid/IOHIDElement.h>
 #endif
@@ -305,29 +306,27 @@ static NativeHidInput *penPointerDevice;
 struct PenPointerSample { unsigned x, y; bool range, contact; };
 
 #if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
-// Pure-kernel observer for Xiaomi Focus Pen (VID 0x0022 PID 0x4D80 / 0x4D81)
-// BLE HID IOHIDUserDevice: workloop-serialized reads of live Report ID 5
-// (pressure) and Report ID 2 (side keys 0x4E/0x4B & top Focus key 0x6E)
-// directly from kIOHIDInputReportElementsKey (actual IOHIDElement* instances).
+// Pure-kernel observer for BLE stylus IOHIDUserDevice instances defined in
+// kPenBleProfiles[] (PenBleProfile.h): workloop-serialized reads of live
+// pressure and button input reports from kIOHIDInputReportElementsKey, plus
+// kernel-side HIDKeyboardModifierMappingPairs suppression for pen keys.
 namespace penBle {
 constexpr unsigned kMaxDevices = 4;
-constexpr uint32_t kVendorId = SHENG_PEN_VID_XIAOMI_BT;
-constexpr uint32_t kProductIdM80p = SHENG_PEN_PID_FOCUS_M80P;
-constexpr uint32_t kProductIdP81c = SHENG_PEN_PID_FOCUS_PRO_P81C;
 constexpr uint64_t kPressureTimeoutNs = 500000000ull;
 
 struct Slot {
     IOHIDDevice *device;
-    IOHIDElement *report5;
-    IOHIDElement *report2;
+    const PenBleProfile *profile;
+    IOHIDElement *pressureReport;
+    IOHIDElement *buttonReport;
     uint32_t vid;
     uint32_t pid;
 };
 
 struct ReadState {
-    IOHIDElement *report5;
-    IOHIDElement *report2;
-    uint32_t pid;
+    const PenBleProfile *profile;
+    IOHIDElement *pressureReport;
+    IOHIDElement *buttonReport;
     bool hasPressure;
     uint32_t pressure;
     uint32_t rawPressure;
@@ -344,6 +343,7 @@ struct ReadState {
 static IOLock *gLock;
 static IONotifier *gMatchNotifier;
 static IONotifier *gTermNotifier;
+static IONotifier *gEventMatchNotifier;
 static Slot gSlots[kMaxDevices];
 static unsigned gSlotCount;
 static uint64_t gTimeoutTicks;
@@ -358,83 +358,170 @@ static IOHIDElement *asElement(OSObject *obj) {
 static IOHIDDevice *asHidDevice(IOService *svc) {
     return svc && svc->metaCast("IOHIDDevice") ? static_cast<IOHIDDevice *>(svc) : nullptr;
 }
-static bool isFocusPenBle(IOHIDDevice *device, uint32_t *vidOut, uint32_t *pidOut) {
-    if (!device) return false;
+static OSDictionary *makeKeyMapPair(uint64_t src, uint64_t dst) {
+    OSDictionary *pair = OSDictionary::withCapacity(2);
+    OSNumber *srcNum = OSNumber::withNumber(src, 64);
+    OSNumber *dstNum = OSNumber::withNumber(dst, 64);
+    if (!pair || !srcNum || !dstNum) {
+        OSSafeReleaseNULL(pair);
+        OSSafeReleaseNULL(srcNum);
+        OSSafeReleaseNULL(dstNum);
+        return nullptr;
+    }
+    const bool ok = pair->setObject("HIDKeyboardModifierMappingSrc", srcNum) &&
+                    pair->setObject("HIDKeyboardModifierMappingDst", dstNum);
+    srcNum->release();
+    dstNum->release();
+    if (!ok) OSSafeReleaseNULL(pair);
+    return pair;
+}
+static void installKeySuppression(IORegistryEntry *entry, const PenBleProfile *profile) {
+    if (!entry || !profile) return;
+    OSDictionary *props = nullptr;
+    if (OSObject *raw = entry->copyProperty("HIDEventServiceProperties")) {
+        if (OSDictionary *dict = OSDynamicCast(OSDictionary, raw))
+            props = OSDynamicCast(OSDictionary, dict->copyCollection());
+        raw->release();
+    }
+    if (!props) props = OSDictionary::withCapacity(2);
+    if (!props) return;
+    OSArray *merged = OSArray::withCapacity(8);
+    if (!merged) { props->release(); return; }
+    if (OSArray *existing = OSDynamicCast(OSArray, props->getObject("HIDKeyboardModifierMappingPairs"))) {
+        const unsigned count = existing->getCount();
+        for (unsigned i = 0; i < count; ++i) {
+            OSDictionary *item = OSDynamicCast(OSDictionary, existing->getObject(i));
+            if (!item) continue;
+            OSNumber *srcNum = OSDynamicCast(OSNumber, item->getObject("HIDKeyboardModifierMappingSrc"));
+            if (srcNum && pen_ble_profile_is_suppressed_src(profile, srcNum->unsigned64BitValue())) continue;
+            merged->setObject(item);
+        }
+    }
+    const uint64_t srcKeys[3] = {
+        pen_ble_profile_suppress_src(profile->key_lower_usage),
+        pen_ble_profile_suppress_src(profile->key_upper_usage),
+        pen_ble_profile_suppress_src(profile->key_focus_usage),
+    };
+    bool ok = true;
+    for (unsigned i = 0; i < 3u && ok; ++i) {
+        if (!srcKeys[i]) continue;
+        OSDictionary *pair = makeKeyMapPair(srcKeys[i], PEN_KEY_SUPPRESS_DST_NONE);
+        if (!pair || !merged->setObject(pair)) ok = false;
+        OSSafeReleaseNULL(pair);
+    }
+    if (ok && props->setObject("HIDKeyboardModifierMappingPairs", merged))
+        entry->setProperty("HIDEventServiceProperties", props);
+    merged->release();
+    props->release();
+}
+static void suppressChildEventServices(IORegistryEntry *parent, const PenBleProfile *profile, unsigned depth) {
+    if (!parent || !profile || !depth) return;
+    OSIterator *it = parent->getChildIterator(gIOServicePlane);
+    if (!it) return;
+    while (OSObject *obj = it->getNextObject()) {
+        IORegistryEntry *child = OSDynamicCast(IORegistryEntry, obj);
+        if (!child) continue;
+        if (child->metaCast("IOHIDEventService")) installKeySuppression(child, profile);
+        else suppressChildEventServices(child, profile, depth - 1);
+    }
+    it->release();
+}
+static const PenBleProfile *matchProfile(IOHIDDevice *device, uint32_t *vidOut, uint32_t *pidOut) {
+    if (!device) return nullptr;
     OSObject *vidObj = device->copyProperty("VendorID");
     OSObject *pidObj = device->copyProperty("ProductID");
     OSObject *trObj  = device->copyProperty("Transport");
     OSNumber *vid = OSDynamicCast(OSNumber, vidObj);
     OSNumber *pid = OSDynamicCast(OSNumber, pidObj);
     OSString *tr  = OSDynamicCast(OSString, trObj);
-    bool ok = false;
+    const PenBleProfile *profile = nullptr;
     uint32_t v = 0, p = 0;
     if (vid && pid && tr &&
         (tr->isEqualTo("Bluetooth") || tr->isEqualTo("Bluetooth Low Energy") ||
          tr->isEqualTo("BluetoothLowEnergy"))) {
         v = vid->unsigned32BitValue();
         p = pid->unsigned32BitValue();
-        ok = (v == kVendorId && (p == kProductIdM80p || p == kProductIdP81c));
+        profile = pen_ble_profile_match(v, p);
     }
-    if (ok) {
+    if (profile) {
         if (vidOut) *vidOut = v;
         if (pidOut) *pidOut = p;
     }
     OSSafeReleaseNULL(trObj);
     OSSafeReleaseNULL(pidObj);
     OSSafeReleaseNULL(vidObj);
-    return ok;
+    return profile;
 }
 static void releaseSlot(Slot &slot) {
-    OSSafeReleaseNULL(slot.report5);
-    OSSafeReleaseNULL(slot.report2);
+    OSSafeReleaseNULL(slot.pressureReport);
+    OSSafeReleaseNULL(slot.buttonReport);
     OSSafeReleaseNULL(slot.device);
+    slot.profile = nullptr;
     slot.vid = 0;
     slot.pid = 0;
 }
 static bool onMatched(void *, void *, IOService *service, IONotifier *) {
     IOHIDDevice *device = asHidDevice(service);
     uint32_t vid = 0, pid = 0;
-    if (!isFocusPenBle(device, &vid, &pid)) return true;
-    IOHIDElement *report5 = nullptr;
-    IOHIDElement *report2 = nullptr;
+    const PenBleProfile *profile = matchProfile(device, &vid, &pid);
+    if (!profile) return true;
+    IOHIDElement *pressureReport = nullptr;
+    IOHIDElement *buttonReport = nullptr;
     if (OSObject *raw = device->copyProperty(kIOHIDInputReportElementsKey)) {
         if (OSArray *arr = OSDynamicCast(OSArray, raw)) {
             for (unsigned i = 0; i < arr->getCount(); ++i) {
                 IOHIDElement *elem = asElement(arr->getObject(i));
                 if (!elem) continue;
                 const uint32_t rid = elem->getReportID();
-                if (rid == 5u && !report5) {
-                    report5 = elem;
-                    report5->retain();
-                } else if (rid == 2u && !report2) {
-                    report2 = elem;
-                    report2->retain();
+                if (profile->pressure_report_id && rid == profile->pressure_report_id && !pressureReport) {
+                    pressureReport = elem;
+                    pressureReport->retain();
+                } else if (profile->button_report_id && rid == profile->button_report_id && !buttonReport) {
+                    buttonReport = elem;
+                    buttonReport->retain();
                 }
             }
         }
         raw->release();
     }
-    IOLog("[sheng-pen-ble] matched vid=0x%x pid=0x%x r5=%u r2=%u\n",
-          vid, pid, report5 ? 1u : 0u, report2 ? 1u : 0u);
+    if (buttonReport) {
+        installKeySuppression(device, profile);
+        suppressChildEventServices(device, profile, 4);
+    }
+    IOLog("[sheng-pen-ble] matched %s vid=0x%x pid=0x%x p=%u b=%u\n",
+          profile->name, vid, pid, pressureReport ? 1u : 0u, buttonReport ? 1u : 0u);
     IOLockLock(gLock);
     ++gDiag.seen;
     gDiag.vid = vid;
     gDiag.pid = pid;
-    if (report5 || report2) {
+    if (pressureReport || buttonReport) {
         bool exists = false;
         for (unsigned i = 0; i < gSlotCount; ++i) {
             if (gSlots[i].device == device) { exists = true; break; }
         }
         if (!exists && gSlotCount < kMaxDevices) {
             device->retain();
-            gSlots[gSlotCount++] = {device, report5, report2, vid, pid};
-            report5 = report2 = nullptr;
+            gSlots[gSlotCount++] = {device, profile, pressureReport, buttonReport, vid, pid};
+            pressureReport = buttonReport = nullptr;
         }
         gDiag.attached = gSlotCount;
     }
     IOLockUnlock(gLock);
-    OSSafeReleaseNULL(report5);
-    OSSafeReleaseNULL(report2);
+    OSSafeReleaseNULL(pressureReport);
+    OSSafeReleaseNULL(buttonReport);
+    return true;
+}
+static bool onEventServiceMatched(void *, void *, IOService *service, IONotifier *) {
+    if (!service || !service->metaCast("IOHIDEventService")) return true;
+    IOService *ancestor = service;
+    for (unsigned depth = 0; ancestor && depth < 4; ++depth) {
+        ancestor = ancestor->getProvider();
+        if (IOHIDDevice *device = asHidDevice(ancestor)) {
+            if (const PenBleProfile *profile = matchProfile(device, nullptr, nullptr))
+                installKeySuppression(service, profile);
+            break;
+        }
+    }
     return true;
 }
 static bool onTerminated(void *, void *, IOService *service, IONotifier *) {
@@ -463,10 +550,10 @@ static bool onTerminated(void *, void *, IOService *service, IONotifier *) {
 }
 static IOReturn readDeviceAction(OSObject *, void *arg0, void *, void *, void *) {
     auto *st = static_cast<ReadState *>(arg0);
-    if (!st) return kIOReturnBadArgument;
-    if (st->report5) {
-        const uint64_t ts = st->report5->getTimeStamp();
-        if (OSData *data = st->report5->getDataValue()) {
+    if (!st || !st->profile) return kIOReturnBadArgument;
+    if (st->pressureReport) {
+        const uint64_t ts = st->pressureReport->getTimeStamp();
+        if (OSData *data = st->pressureReport->getDataValue()) {
             const size_t len = data->getLength();
             const uint8_t *bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
             st->r5Len = static_cast<uint32_t>(len);
@@ -476,7 +563,8 @@ static IOReturn readDeviceAction(OSObject *, void *arg0, void *, void *, void *)
                 for (size_t k = copyLen; k < 8u; ++k) st->r5Sample[k] = 0u;
             }
             uint32_t pressure = 0, raw = 0;
-            if (sheng_pen_ble_decode_pressure_for_pid(st->pid, 5u, bytes, len, &pressure, &raw)) {
+            if (pen_ble_profile_decode_pressure(st->profile, st->profile->pressure_report_id,
+                                                bytes, len, &pressure, &raw)) {
                 st->hasPressure = true;
                 st->pressure = pressure;
                 st->rawPressure = raw;
@@ -484,14 +572,15 @@ static IOReturn readDeviceAction(OSObject *, void *arg0, void *, void *, void *)
             }
         }
     }
-    if (st->report2) {
-        const uint64_t ts2 = st->report2->getTimeStamp();
-        if (OSData *data = st->report2->getDataValue()) {
+    if (st->buttonReport) {
+        const uint64_t ts2 = st->buttonReport->getTimeStamp();
+        if (OSData *data = st->buttonReport->getDataValue()) {
             const size_t len = data->getLength();
             st->r2Len = static_cast<uint32_t>(len);
             uint32_t btns = 0, key = 0;
-            if (sheng_pen_ble_decode_report2(static_cast<const uint8_t *>(data->getBytesNoCopy()),
-                                             len, &btns, &key)) {
+            if (pen_ble_profile_decode_buttons(st->profile,
+                                               static_cast<const uint8_t *>(data->getBytesNoCopy()),
+                                               len, &btns, &key)) {
                 st->hasReport2 = true;
                 st->r2Timestamp = ts2;
                 st->buttons = btns;
@@ -511,8 +600,14 @@ static void start() {
     gMatchNotifier = IOService::addMatchingNotification(gIOMatchedNotification, matching, onMatched, nullptr, nullptr, 0);
     gTermNotifier = IOService::addMatchingNotification(gIOTerminatedNotification, matching, onTerminated, nullptr, nullptr, 0);
     matching->release();
+    if (OSDictionary *eventMatching = IOService::serviceMatching("IOHIDEventService")) {
+        gEventMatchNotifier = IOService::addMatchingNotification(
+            gIOMatchedNotification, eventMatching, onEventServiceMatched, nullptr, nullptr, 0);
+        eventMatching->release();
+    }
 }
 static void stop() {
+    if (gEventMatchNotifier) { gEventMatchNotifier->remove(); gEventMatchNotifier = nullptr; }
     if (gMatchNotifier) { gMatchNotifier->remove(); gMatchNotifier = nullptr; }
     if (gTermNotifier) { gTermNotifier->remove(); gTermNotifier = nullptr; }
     if (!gLock) return;
@@ -542,8 +637,8 @@ static unsigned sample(uint32_t *outPressure, uint64_t *outTime, uint32_t *outBu
     for (unsigned i = 0; i < count; ++i) {
         local[i] = gSlots[i];
         if (local[i].device) local[i].device->retain();
-        if (local[i].report5) local[i].report5->retain();
-        if (local[i].report2) local[i].report2->retain();
+        if (local[i].pressureReport) local[i].pressureReport->retain();
+        if (local[i].buttonReport) local[i].buttonReport->retain();
     }
     IOLockUnlock(gLock);
     uint32_t pressure = 0, raw = 0, r5Len = 0, r2Len = 0, buttons = 0, key = 0;
@@ -554,9 +649,9 @@ static unsigned sample(uint32_t *outPressure, uint64_t *outTime, uint32_t *outBu
         IOWorkLoop *wl = local[i].device ? local[i].device->getWorkLoop() : nullptr;
         if (!wl) continue;
         ReadState st = {};
-        st.report5 = local[i].report5;
-        st.report2 = local[i].report2;
-        st.pid = local[i].pid;
+        st.profile = local[i].profile;
+        st.pressureReport = local[i].pressureReport;
+        st.buttonReport = local[i].buttonReport;
         if (wl->runAction(&readDeviceAction, local[i].device, &st) == kIOReturnSuccess) {
             if (st.r5Len) r5Len = st.r5Len;
             if (st.r2Len) r2Len = st.r2Len;
