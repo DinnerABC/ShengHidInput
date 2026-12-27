@@ -268,6 +268,14 @@ int main(void) {
     uint8_t c_r7[3] = {0x07, 0xff, 0x0f};
     assert(pen_ble_profile_decode_pressure(cp, 7u, c_r7, sizeof c_r7, &p, &raw) == 1);
     assert(raw == 4095u && p == 8191u);
+    PenBleProfile tiny = *cp;
+    tiny.pressure_payload_bytes = 3u;
+    uint8_t bare3[3] = {7u, 1u, 0u};
+    assert(pen_ble_profile_decode_pressure(&tiny, 7u, bare3, 3u, &p, &raw) && raw == 263u);
+    tiny.pressure_payload_bytes = 1u;
+    assert(!pen_ble_profile_decode_pressure(&tiny, 7u, bare3, 1u, &p, &raw));
+    assert(!pen_ble_profile_decode_pressure(cp, 7u, bare3, 1u, &p, &raw));
+    assert(!pen_ble_profile_decode_pressure(cp, 7u, r5_15, 15u, &p, &raw));
     uint8_t c_r3[3] = {0x03, 0x4fu, 0x50u};
     uint32_t btns = 0, key = 0;
     assert(pen_ble_profile_decode_buttons(cp, c_r3, sizeof c_r3, &btns, &key) == 1);

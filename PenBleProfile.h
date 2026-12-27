@@ -24,7 +24,7 @@ extern "C" {
  *      usages for Lower / Upper / Focus buttons (set unused usages to 0).
  *   2. If the pen's raw BLE advertising packets do not show up in macOS
  *      System Settings -> Bluetooth, also append a matching entry in
- *      QcaBluetooth/include/qbt_ble_adv_fixup.h.
+ *      the device's BluetoothProbe.cpp board profile table.
  */
 typedef struct {
     const char *name;
@@ -111,17 +111,15 @@ static inline int pen_ble_profile_decode_pressure(const PenBleProfile *profile,
         return 0;
     }
     const size_t expected = profile->pressure_payload_bytes ? (size_t)profile->pressure_payload_bytes : 2u;
-    uint32_t raw = 0;
-    if (size == expected + 1u || size == 3u) {
-        if (data[0] != profile->pressure_report_id) return 0;
-        raw = (uint32_t)data[1] | ((uint32_t)data[2] << 8);
-    } else if (size == expected || size == 2u) {
-        raw = (uint32_t)data[0] | ((uint32_t)data[1] << 8);
-    } else if (size > 3u && data[0] == profile->pressure_report_id) {
-        raw = (uint32_t)data[1] | ((uint32_t)data[2] << 8);
-    } else {
-        return 0;
+    // The supported layouts start with a little-endian 16-bit pressure.
+    // Prefer the configured bare length even when byte zero equals the ID.
+    if (expected < 2u || size < 2u) return 0;
+    size_t offset = 0u;
+    if (size != expected && size != 2u) {
+        if ((size != expected + 1u && size != 3u) || data[0] != report_id) return 0;
+        offset = 1u;
     }
+    const uint32_t raw = (uint32_t)data[offset] | ((uint32_t)data[offset + 1u] << 8);
 
     if (out_raw) *out_raw = raw;
     const uint32_t pmax = profile->pressure_max ? profile->pressure_max : SHENG_PEN_PRESSURE_MAX;
